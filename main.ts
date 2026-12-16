@@ -32,53 +32,70 @@ const paint = {
   hill: [140, 170, 130] as Colour,
 };
 
-function plot(x: number, y: number, c: Colour): void {
-  if (x < 0 || y < 0 || x >= SIZE || y >= SIZE) return;
-  const at = (y * SIZE + x) * 3;
-  canvas[at] = c[0];
-  canvas[at + 1] = c[1];
-  canvas[at + 2] = c[2];
+function plot(px: number, py: number, colour: Colour): void {
+  const inside = px >= 0 && py >= 0 && px < SIZE && py < SIZE;
+  if (!inside) return;
+  const offset = (py * SIZE + px) * 3;
+  canvas[offset] = colour[0];
+  canvas[offset + 1] = colour[1];
+  canvas[offset + 2] = colour[2];
 }
 
 type Box = readonly [number, number, number, number, Colour];
 function boxes(list: readonly Box[]): void {
-  for (const [x0, y0, x1, y1, c] of list) {
-    for (let y = Math.floor(y0); y < y1; y++) {
-      for (let x = Math.floor(x0); x < x1; x++) plot(x, y, c);
+  for (const box of list) {
+    const [left, top, right, bottom, colour] = box;
+    for (let row = Math.floor(top); row < bottom; row++) {
+      for (let col = Math.floor(left); col < right; col++) {
+        plot(col, row, colour);
+      }
     }
   }
 }
 
 type Oval = readonly [number, number, number, number, Colour];
 function ovals(list: readonly Oval[]): void {
-  for (const [cx, cy, rx, ry, c] of list) {
-    for (let y = Math.floor(cy - ry); y <= cy + ry; y++) {
-      for (let x = Math.floor(cx - rx); x <= cx + rx; x++) {
-        const nx = (x - cx) / rx;
-        const ny = (y - cy) / ry;
-        if (nx * nx + ny * ny <= 1) plot(x, y, c);
+  for (const oval of list) {
+    const [cx, cy, rx, ry, colour] = oval;
+    const yStart = Math.floor(cy - ry);
+    const yEnd = Math.floor(cy + ry);
+    const xStart = Math.floor(cx - rx);
+    const xEnd = Math.floor(cx + rx);
+    for (let row = yStart; row <= yEnd; row++) {
+      const ny = (row - cy) / ry;
+      for (let col = xStart; col <= xEnd; col++) {
+        const nx = (col - cx) / rx;
+        if (nx * nx + ny * ny <= 1) plot(col, row, colour);
       }
     }
   }
 }
 
 // Elliptical ring, used for cushion piping and the dog's mouth.
-function outline(cx: number, cy: number, rx: number, ry: number, thick: number, c: Colour): void {
-  for (let y = Math.floor(cy - ry - thick); y <= cy + ry + thick; y++) {
-    for (let x = Math.floor(cx - rx - thick); x <= cx + rx + thick; x++) {
-      const nx = (x - cx) / rx;
-      const ny = (y - cy) / ry;
-      const dist = Math.sqrt(nx * nx + ny * ny);
-      if (Math.abs(dist - 1) * Math.min(rx, ry) < thick) plot(x, y, c);
+function outline(
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  thick: number,
+  colour: Colour,
+): void {
+  const reach = Math.min(rx, ry);
+  for (let row = Math.floor(cy - ry - thick); row <= cy + ry + thick; row++) {
+    const ny = (row - cy) / ry;
+    for (let col = Math.floor(cx - rx - thick); col <= cx + rx + thick; col++) {
+      const nx = (col - cx) / rx;
+      const radial = Math.sqrt(nx * nx + ny * ny);
+      if (Math.abs(radial - 1) * reach < thick) plot(col, row, colour);
     }
   }
 }
 
 // Fixed-seed generator: identical tufts on every run, byte for byte.
-let state = 20261219;
+let rngState = 20261219;
 function nextRand(): number {
-  state = (state * 1103515245 + 12345) & 0x7fffffff;
-  return state / 0x7fffffff;
+  rngState = (rngState * 1103515245 + 12345) & 0x7fffffff;
+  return rngState / 0x7fffffff;
 }
 
 // Room backdrop plus the little framed landscape on the wall.
@@ -197,41 +214,48 @@ ovals([
 ]);
 
 // Hand-rolled PNG writer: CRC32 table, chunks, zlib-deflated scanlines.
+const CRC_POLYNOMIAL = 0xedb88320;
 const crcTable = new Int32Array(256);
-for (let n = 0; n < 256; n++) {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  crcTable[n] = c;
+for (let byte = 0; byte < 256; byte++) {
+  let value = byte;
+  for (let bit = 0; bit < 8; bit++) {
+    value = value & 1 ? CRC_POLYNOMIAL ^ (value >>> 1) : value >>> 1;
+  }
+  crcTable[byte] = value;
 }
 function crcOf(buf: Buffer): number {
-  let c = 0xffffffff;
-  for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
+  let running = 0xffffffff;
+  for (const byte of buf) {
+    running = crcTable[(running ^ byte) & 0xff] ^ (running >>> 8);
+  }
+  return (running ^ 0xffffffff) >>> 0;
 }
 function makeChunk(type: string, data: Buffer): Buffer {
-  const head = Buffer.alloc(4);
-  head.writeUInt32BE(data.length);
-  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
-  const tail = Buffer.alloc(4);
-  tail.writeUInt32BE(crcOf(body));
-  return Buffer.concat([head, body, tail]);
+  const lengthField = Buffer.alloc(4);
+  lengthField.writeUInt32BE(data.length);
+  const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const crcField = Buffer.alloc(4);
+  crcField.writeUInt32BE(crcOf(typeAndData));
+  return Buffer.concat([lengthField, typeAndData, crcField]);
 }
 function encodePng(): Buffer {
-  const stride = 1 + SIZE * 3;
-  const raw = Buffer.alloc(SIZE * stride);
-  for (let y = 0; y < SIZE; y++) {
-    raw[y * stride] = 0;
-    Buffer.from(canvas.buffer, y * SIZE * 3, SIZE * 3).copy(raw, y * stride + 1);
+  const bytesPerRow = 1 + SIZE * 3;
+  const scanlines = Buffer.alloc(SIZE * bytesPerRow);
+  for (let row = 0; row < SIZE; row++) {
+    scanlines[row * bytesPerRow] = 0;
+    const source = Buffer.from(canvas.buffer, row * SIZE * 3, SIZE * 3);
+    source.copy(scanlines, row * bytesPerRow + 1);
   }
-  const header = Buffer.alloc(13);
-  header.writeUInt32BE(SIZE, 0);
-  header.writeUInt32BE(SIZE, 4);
-  header[8] = 8;
-  header[9] = 2;
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(SIZE, 0);
+  ihdr.writeUInt32BE(SIZE, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   return Buffer.concat([
-    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-    makeChunk("IHDR", header),
-    makeChunk("IDAT", deflateSync(raw, { level: 9 })),
+    signature,
+    makeChunk("IHDR", ihdr),
+    makeChunk("IDAT", deflateSync(scanlines, { level: 9 })),
     makeChunk("IEND", Buffer.alloc(0)),
   ]);
 }
