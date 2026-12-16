@@ -2,12 +2,15 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { deflateSync } from "node:zlib";
 
-// Finisher refactor, same picture: golden retriever sitting proudly in
-// the exploded middle cushion of a teal sofa, fluff absolutely everywhere,
-// expression saying nothing happened. Deterministic 1024x1024 PNG, drawn
-// pixel by pixel from shape tables below; no image assets involved.
+// Sofa Fluff Denial: a golden retriever sitting proudly in the exploded
+// middle cushion of a teal sofa, fluff absolutely everywhere, wearing
+// the expression of a dog to whom nothing whatsoever has happened.
+// Deterministic 1024x1024 PNG, drawn pixel by pixel from the shape
+// tables below; no image assets, no fonts, no randomness beyond a
+// fixed-seed generator, so every run writes identical bytes.
 
 const SIZE = 1024;
+const MAX_PNG_BYTES = 1048576;
 type Colour = readonly [number, number, number];
 const canvas = new Uint8Array(SIZE * SIZE * 3);
 
@@ -59,6 +62,7 @@ function ovals(list: readonly Oval[]): void {
   }
 }
 
+// Elliptical ring, used for cushion piping and the dog's mouth.
 function outline(cx: number, cy: number, rx: number, ry: number, thick: number, c: Colour): void {
   for (let y = Math.floor(cy - ry - thick); y <= cy + ry + thick; y++) {
     for (let x = Math.floor(cx - rx - thick); x <= cx + rx + thick; x++) {
@@ -212,29 +216,42 @@ function makeChunk(type: string, data: Buffer): Buffer {
   tail.writeUInt32BE(crcOf(body));
   return Buffer.concat([head, body, tail]);
 }
-const stride = 1 + SIZE * 3;
-const raw = Buffer.alloc(SIZE * stride);
-for (let y = 0; y < SIZE; y++) {
-  raw[y * stride] = 0;
-  Buffer.from(canvas.buffer, y * SIZE * 3, SIZE * 3).copy(raw, y * stride + 1);
+function encodePng(): Buffer {
+  const stride = 1 + SIZE * 3;
+  const raw = Buffer.alloc(SIZE * stride);
+  for (let y = 0; y < SIZE; y++) {
+    raw[y * stride] = 0;
+    Buffer.from(canvas.buffer, y * SIZE * 3, SIZE * 3).copy(raw, y * stride + 1);
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(SIZE, 0);
+  header.writeUInt32BE(SIZE, 4);
+  header[8] = 8;
+  header[9] = 2;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    makeChunk("IHDR", header),
+    makeChunk("IDAT", deflateSync(raw, { level: 9 })),
+    makeChunk("IEND", Buffer.alloc(0)),
+  ]);
 }
-const header = Buffer.alloc(13);
-header.writeUInt32BE(SIZE, 0);
-header.writeUInt32BE(SIZE, 4);
-header[8] = 8;
-header[9] = 2;
-const png = Buffer.concat([
-  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-  makeChunk("IHDR", header),
-  makeChunk("IDAT", deflateSync(raw, { level: 9 })),
-  makeChunk("IEND", Buffer.alloc(0)),
-]);
-if (png.length > 1048576) throw new Error("PNG over the size cap: " + png.length);
-if (png[0] !== 137 || png[1] !== 80 || png[2] !== 78 || png[3] !== 71) {
-  throw new Error("encoded bytes do not start with the PNG signature");
+function checkPng(png: Buffer): void {
+  if (png.length > MAX_PNG_BYTES) {
+    throw new Error("PNG over the size cap: " + png.length);
+  }
+  if (png[0] !== 137 || png[1] !== 80 || png[2] !== 78 || png[3] !== 71) {
+    throw new Error("encoded bytes do not start with the PNG signature");
+  }
+  if (png.length < 1000) throw new Error("PNG suspiciously small: " + png.length);
+  // IHDR width/height sit at fixed offsets after signature+length+type.
+  if (png.readUInt32BE(16) !== SIZE || png.readUInt32BE(20) !== SIZE) {
+    throw new Error("IHDR dimensions are not " + SIZE + "x" + SIZE);
+  }
 }
 
-if (png.length < 1000) throw new Error("PNG suspiciously small: " + png.length);
+const png = encodePng();
+checkPng(png);
+
 const dest = process.env.OUTPUT_DIR ?? "/output";
 fs.mkdirSync(dest, { recursive: true });
 fs.writeFileSync(path.join(dest, "entry.png"), png);
