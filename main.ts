@@ -251,6 +251,8 @@ function checkPng(png: Buffer): void {
 
 const png = encodePng();
 checkPng(png);
+// Determinism guard: encoding the same canvas twice must agree.
+if (!encodePng().equals(png)) throw new Error("PNG encoding is not deterministic");
 
 const dest = process.env.OUTPUT_DIR ?? "/output";
 fs.mkdirSync(dest, { recursive: true });
